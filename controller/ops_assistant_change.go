@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 // Every write the operations assistant can make goes through one request
@@ -103,6 +104,10 @@ type opsAssistantMetaStatus struct {
 	modelName string
 	metaID    int
 	status    int
+	// inherited is the rule row that governed the model before it gets its own
+	// exact row; its display metadata is copied so the pricing page keeps the
+	// vendor, icon and description.
+	inherited *model.Model
 }
 
 type opsAssistantChannelModels struct {
@@ -133,6 +138,22 @@ type opsAssistantResolvedChange struct {
 	upstreamCheck        []*model.Channel
 	upstreamCheckEnabled bool
 	channelStatus        *opsAssistantChannelStatus
+}
+
+// validateOpsAssistantModelName rejects names that cannot be stored safely:
+// channels keep their models as a comma-joined list, and the metadata column
+// holds at most 128 characters.
+func validateOpsAssistantModelName(modelName string) error {
+	if modelName == "" {
+		return errors.New("模型名称不能为空")
+	}
+	if strings.Contains(modelName, ",") {
+		return fmt.Errorf("模型名称不能包含逗号：%s", modelName)
+	}
+	if len(modelName) > opsAssistantMaxModelNameLength {
+		return fmt.Errorf("模型名称过长：%s", modelName)
+	}
+	return nil
 }
 
 func resolveOpsAssistantChange(request opsAssistantChangeRequest) (*opsAssistantResolvedChange, error) {
@@ -203,6 +224,9 @@ func resolveOpsAssistantListingChange(request opsAssistantChangeRequest) (*opsAs
 	resolved := &opsAssistantResolvedChange{plan: opsAssistantChangePlan{Type: request.Type}}
 	uncallable := make([]string, 0)
 	for _, modelName := range modelNames {
+		if err := validateOpsAssistantModelName(modelName); err != nil {
+			return nil, err
+		}
 		exactMeta := metaIndex.exact[modelName]
 		served := slices.ContainsFunc(channels, func(channel *model.Channel) bool {
 			return slices.Contains(nextModels[channel.Id], modelName)
@@ -216,6 +240,8 @@ func resolveOpsAssistantListingChange(request opsAssistantChangeRequest) (*opsAs
 			metaStatus := opsAssistantMetaStatus{modelName: modelName, status: targetStatus}
 			if exactMeta != nil {
 				metaStatus.metaID = exactMeta.Id
+			} else {
+				metaStatus.inherited = metaIndex.lookup(modelName)
 			}
 			resolved.metaStatuses = append(resolved.metaStatuses, metaStatus)
 			item := opsAssistantChangeItem{Target: modelName, Field: "listing", Before: "listed", After: "hidden"}
@@ -318,6 +344,9 @@ func resolveOpsAssistantPriceChange(request opsAssistantChangeRequest) (*opsAssi
 	modelName := strings.TrimSpace(request.ModelName)
 	if modelName == "" {
 		return nil, errors.New("请指定要改价的模型")
+	}
+	if err := validateOpsAssistantModelName(modelName); err != nil {
+		return nil, err
 	}
 	if request.Price == nil {
 		return nil, errors.New("没有给出要修改的价格")
@@ -445,8 +474,11 @@ func resolveOpsAssistantPriceChange(request opsAssistantChangeRequest) (*opsAssi
 			for resolution, price := range taskPrice.ResolutionPrices {
 				resolutionPrices[resolution] = price
 			}
-			for resolution, price := range edit.TaskResolution {
-				resolution = strings.TrimSpace(resolution)
+			for requested, price := range edit.TaskResolution {
+				// The relay normalizes the request's resolution before its
+				// exact lookup, so the saved key must be in the same form or
+				// no request would ever match it.
+				resolution := billing_setting.NormalizeTaskBillingResolutionForModel(modelName, requested)
 				if resolution == "" {
 					return nil, errors.New("分辨率不能为空")
 				}
@@ -515,6 +547,11 @@ func resolveOpsAssistantPriceChange(request opsAssistantChangeRequest) (*opsAssi
 		return nil, errors.New("没有需要改动的内容：价格已经是这个数了")
 	}
 
+	sharedKeyEdited := edit.PerCall != nil || edit.InputPer1M != nil || edit.OutputPer1M != nil ||
+		edit.Image1K != nil || edit.Image2K != nil || edit.Image4K != nil
+	if key != modelName && sharedKeyEdited {
+		warnings = append(warnings, fmt.Sprintf("这个模型和同系列模型共用一个价格（%s），改了以后整个系列的价格都会变。", key))
+	}
 	if hasZero {
 		warnings = append(warnings, "有价格被设成了 0，等于这一项免费。")
 	}
@@ -556,6 +593,10 @@ func resolveOpsAssistantUpstreamModelsChange(request opsAssistantChangeRequest) 
 		return nil, errors.New("所选模型不在该渠道待处理的上游变更里，请先重新检测上游模型")
 	}
 
+	if len(applySelectedModelChanges(normalizeModelNames(channel.GetModels()), selection.addModels, selection.removeModels)) == 0 {
+		return nil, fmt.Errorf("这样改完渠道「%s」就没有任何模型了；请改为停用这个渠道", channel.Name)
+	}
+
 	resolved := &opsAssistantResolvedChange{
 		plan:     opsAssistantChangePlan{Type: request.Type},
 		upstream: selection,
@@ -594,6 +635,11 @@ func resolveOpsAssistantUpstreamCheckChange(request opsAssistantChangeRequest) (
 	var channels []*model.Channel
 	if err := query.Find(&channels).Error; err != nil {
 		return nil, err
+	}
+	for _, channelID := range request.ChannelIDs {
+		if !slices.ContainsFunc(channels, func(channel *model.Channel) bool { return channel.Id == channelID }) {
+			return nil, fmt.Errorf("渠道 %d 不存在", channelID)
+		}
 	}
 
 	resolved := &opsAssistantResolvedChange{
@@ -674,25 +720,60 @@ func resolveOpsAssistantChannelStatusChange(request opsAssistantChangeRequest) (
 // apply performs the resolved writes and refreshes the caches that relay and
 // the pricing page read from.
 func (change *opsAssistantResolvedChange) apply() error {
-	for _, metaStatus := range change.metaStatuses {
-		if metaStatus.metaID > 0 {
-			if err := model.DB.Model(&model.Model{}).Where("id = ?", metaStatus.metaID).Update("status", metaStatus.status).Error; err != nil {
-				return err
+	// Listing status, channel model lists and abilities must move together: a
+	// half-applied removal would leave a model callable through stale
+	// abilities with nothing left to retry.
+	if len(change.metaStatuses) > 0 || len(change.channelModels) > 0 {
+		err := model.DB.Transaction(func(tx *gorm.DB) error {
+			now := common.GetTimestamp()
+			for _, metaStatus := range change.metaStatuses {
+				if metaStatus.metaID > 0 {
+					if err := tx.Model(&model.Model{}).Where("id = ?", metaStatus.metaID).Update("status", metaStatus.status).Error; err != nil {
+						return err
+					}
+					continue
+				}
+				meta := model.Model{
+					ModelName:   metaStatus.modelName,
+					NameRule:    model.NameRuleExact,
+					CreatedTime: now,
+					UpdatedTime: now,
+				}
+				if metaStatus.inherited != nil {
+					meta.ModelType = metaStatus.inherited.ModelType
+					meta.Description = metaStatus.inherited.Description
+					meta.Icon = metaStatus.inherited.Icon
+					meta.Tags = metaStatus.inherited.Tags
+					meta.VendorID = metaStatus.inherited.VendorID
+					meta.Endpoints = metaStatus.inherited.Endpoints
+				} else {
+					meta.VendorID = model.DefaultVendorIDForModel(metaStatus.modelName)
+				}
+				if err := tx.Create(&meta).Error; err != nil {
+					return err
+				}
+				// Written separately because GORM applies the column default
+				// (1) to a zero status on create.
+				if err := tx.Model(&model.Model{}).Where("id = ?", meta.Id).Updates(map[string]interface{}{
+					"status":        metaStatus.status,
+					"sync_official": 1,
+				}).Error; err != nil {
+					return err
+				}
 			}
-			continue
-		}
-		meta := model.Model{ModelName: metaStatus.modelName, Status: metaStatus.status, SyncOfficial: 1, NameRule: model.NameRuleExact}
-		if err := meta.Insert(); err != nil {
-			return err
-		}
-	}
-	for _, channelModels := range change.channelModels {
-		channel := channelModels.channel
-		channel.Models = strings.Join(channelModels.models, ",")
-		if err := model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
-			return err
-		}
-		if err := channel.UpdateAbilities(nil); err != nil {
+			for _, channelModels := range change.channelModels {
+				channel := channelModels.channel
+				channel.Models = strings.Join(channelModels.models, ",")
+				if err := tx.Model(&model.Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
+					return err
+				}
+				if err := channel.UpdateAbilities(tx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}

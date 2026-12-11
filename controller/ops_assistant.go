@@ -117,10 +117,10 @@ func (book opsAssistantPriceBook) describe(modelName string) opsAssistantPricing
 		pricing.Task = &task
 		pricing.Kind = opsAssistantPricingTask
 	}
+	// A tiered mode without an expression still routes the model through
+	// expression billing (and fails there), so it is never editable here.
 	if billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr {
-		if _, ok := billing_setting.GetBillingExpr(modelName); ok {
-			pricing.Kind = opsAssistantPricingTieredExpr
-		}
+		pricing.Kind = opsAssistantPricingTieredExpr
 	}
 	return pricing
 }

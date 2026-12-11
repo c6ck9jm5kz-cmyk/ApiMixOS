@@ -145,6 +145,30 @@ func TestOpsAssistantPriceChangeWarnsWhenEditedPriceDoesNotBill(t *testing.T) {
 	assert.Contains(t, change.plan.Warnings[0], "不会生效")
 }
 
+func TestOpsAssistantPriceChangeStoresTaskResolutionInRelayForm(t *testing.T) {
+	change, err := resolveOpsAssistantChange(opsAssistantChangeRequest{
+		Type:      opsAssistantChangeModelPrice,
+		ModelName: "apimix-test-video",
+		Price: &opsAssistantPriceEdit{
+			TaskMode:       "per-second",
+			TaskResolution: map[string]float64{"1080P": 0.5},
+		},
+	})
+	require.NoError(t, err)
+
+	var saved map[string]struct {
+		Mode             string             `json:"mode"`
+		ResolutionPrices map[string]float64 `json:"resolution_prices"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(change.options["billing_setting.task_billing_pricing"], &saved))
+	assert.Equal(t, "per-second", saved["apimix-test-video"].Mode)
+	assert.Equal(t, map[string]float64{"1080p": 0.5}, saved["apimix-test-video"].ResolutionPrices)
+	assert.Equal(t, []opsAssistantChangeItem{
+		{Target: "apimix-test-video", Field: "task_mode", After: "per-second"},
+		{Target: "apimix-test-video", Field: "task_resolution:1080p", After: "0.5"},
+	}, change.plan.Items)
+}
+
 func setupOpsAssistantChangeTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
@@ -257,4 +281,48 @@ func TestOpsAssistantListingRemoveRefusesToEmptyChannel(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "supplier-a")
+}
+
+func TestOpsAssistantListingRejectsCommaInModelName(t *testing.T) {
+	db := setupOpsAssistantChangeTestDB(t)
+
+	channel := model.Channel{Id: 1, Name: "supplier-a", Status: common.ChannelStatusEnabled, Group: "default", Models: "apimix-test-other"}
+	require.NoError(t, db.Create(&channel).Error)
+
+	_, err := resolveOpsAssistantChange(opsAssistantChangeRequest{
+		Type:       opsAssistantChangeModelListing,
+		ModelNames: []string{"apimix-a,apimix-b"},
+		Action:     opsAssistantListingList,
+		ChannelIDs: []int{1},
+	})
+	require.Error(t, err)
+}
+
+func TestOpsAssistantListingHideKeepsRuleMetadata(t *testing.T) {
+	db := setupOpsAssistantChangeTestDB(t)
+
+	channel := model.Channel{Id: 1, Name: "supplier-a", Status: common.ChannelStatusEnabled, Group: "default", Models: opsAssistantTestChatModel}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, channel.UpdateAbilities(nil))
+	rule := model.Model{ModelName: "apimix-test-", Status: 1, NameRule: model.NameRulePrefix, VendorID: 7, Icon: "Apimix", Tags: "chat"}
+	require.NoError(t, rule.Insert())
+
+	change, err := resolveOpsAssistantChange(opsAssistantChangeRequest{
+		Type:       opsAssistantChangeModelListing,
+		ModelNames: []string{opsAssistantTestChatModel},
+		Action:     opsAssistantListingHide,
+	})
+	require.NoError(t, err)
+	require.NoError(t, change.apply())
+
+	var exact model.Model
+	require.NoError(t, db.Where("model_name = ? AND name_rule = ?", opsAssistantTestChatModel, model.NameRuleExact).First(&exact).Error)
+	assert.Equal(t, 0, exact.Status)
+	assert.Equal(t, 7, exact.VendorID)
+	assert.Equal(t, "Apimix", exact.Icon)
+	assert.Equal(t, "chat", exact.Tags)
+
+	var storedRule model.Model
+	require.NoError(t, db.First(&storedRule, rule.Id).Error)
+	assert.Equal(t, 1, storedRule.Status)
 }

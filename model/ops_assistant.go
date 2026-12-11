@@ -1,5 +1,7 @@
 package model
 
+import "strings"
+
 // OpsAssistantLogGroup counts relay logs for one channel/model pair.
 type OpsAssistantLogGroup struct {
 	ChannelId int    `json:"channel_id"`
@@ -65,4 +67,25 @@ func CountOpsAssistantTasks(startTimestamp int64, status TaskStatus) (int64, err
 	}
 	err := query.Count(&count).Error
 	return count, err
+}
+
+// DefaultVendorIDForModel returns the existing vendor the pricing page infers
+// for a model that has no metadata row, or 0 when none matches. A model that
+// gets its first metadata row should carry this vendor so the row does not
+// replace the inferred one with nothing.
+func DefaultVendorIDForModel(modelName string) int {
+	modelLower := strings.ToLower(modelName)
+	for pattern, vendorName := range defaultVendorRules {
+		if !strings.Contains(modelLower, pattern) {
+			continue
+		}
+		// Find with a limit instead of First: a missing vendor is expected
+		// and must not be logged as a record-not-found error.
+		var vendor Vendor
+		if err := DB.Where("name = ?", vendorName).Limit(1).Find(&vendor).Error; err != nil {
+			return 0
+		}
+		return vendor.Id
+	}
+	return 0
 }
