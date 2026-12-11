@@ -724,6 +724,14 @@ func (change *opsAssistantResolvedChange) apply() error {
 	// half-applied removal would leave a model callable through stale
 	// abilities with nothing left to retry.
 	if len(change.metaStatuses) > 0 || len(change.channelModels) > 0 {
+		// Vendor inference reads through the shared connection, so it is done
+		// before the write transaction opens.
+		inferredVendorIDs := make(map[string]int)
+		for _, metaStatus := range change.metaStatuses {
+			if metaStatus.metaID == 0 && metaStatus.inherited == nil {
+				inferredVendorIDs[metaStatus.modelName] = model.DefaultVendorIDForModel(metaStatus.modelName)
+			}
+		}
 		err := model.DB.Transaction(func(tx *gorm.DB) error {
 			now := common.GetTimestamp()
 			for _, metaStatus := range change.metaStatuses {
@@ -747,7 +755,7 @@ func (change *opsAssistantResolvedChange) apply() error {
 					meta.VendorID = metaStatus.inherited.VendorID
 					meta.Endpoints = metaStatus.inherited.Endpoints
 				} else {
-					meta.VendorID = model.DefaultVendorIDForModel(metaStatus.modelName)
+					meta.VendorID = inferredVendorIDs[metaStatus.modelName]
 				}
 				if err := tx.Create(&meta).Error; err != nil {
 					return err
