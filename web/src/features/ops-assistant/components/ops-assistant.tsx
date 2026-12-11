@@ -22,9 +22,11 @@ import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
-import { getUserModels } from '@/lib/api'
-
-import { getOverview, saveAssistantModel } from '../api'
+import {
+  getOverview,
+  listAssistantModelGroups,
+  saveAssistantModel,
+} from '../api'
 import { OPS_ASSISTANT_QUERY_KEYS } from '../constants'
 import { useOpsAssistant } from '../hooks/use-ops-assistant'
 import { pickDefaultAssistantModel } from '../lib/default-model'
@@ -51,16 +53,21 @@ export function OpsAssistant() {
   })
   const userModelsQuery = useQuery({
     queryKey: OPS_ASSISTANT_QUERY_KEYS.userModels,
-    queryFn: async () => (await getUserModels()).data ?? [],
+    queryFn: listAssistantModelGroups,
     staleTime: USER_MODELS_STALE_MS,
     enabled: open,
   })
 
-  const availableModels = userModelsQuery.data
+  const availableModels = userModelsQuery.data?.models
+  const groupsByModel = userModelsQuery.data?.groupsByModel
   const savedModel = overviewQuery.data?.model ?? ''
   const model = useMemo(
     () => savedModel || pickDefaultAssistantModel(availableModels ?? []),
     [savedModel, availableModels]
+  )
+  const modelGroups = useMemo(
+    () => groupsByModel?.[model] ?? [],
+    [groupsByModel, model]
   )
 
   const refreshOverview = useCallback(() => {
@@ -71,6 +78,7 @@ export function OpsAssistant() {
 
   const assistant = useOpsAssistant({
     model,
+    groups: modelGroups,
     onOverviewStale: refreshOverview,
   })
 

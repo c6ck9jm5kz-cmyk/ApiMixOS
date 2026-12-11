@@ -196,3 +196,43 @@ export async function listLogs(params: {
   )
   return page.items ?? []
 }
+
+export type AssistantModelGroups = {
+  /** Every chat-callable model name, across all of the user's groups. */
+  models: string[]
+  /** For each model, the groups that offer it, cheapest group first. */
+  groupsByModel: Record<string, string[]>
+}
+
+/**
+ * List the models the current user can call together with the groups that
+ * offer each one. A playground request is routed inside one group, so the
+ * assistant has to send a group that really has a channel for its model.
+ */
+export async function listAssistantModelGroups(): Promise<AssistantModelGroups> {
+  const groups = await unwrap<Record<string, { ratio: number | string }>>(
+    api.get('/api/user/self/groups', QUIET)
+  )
+  // "auto" is a routing alias, not a group with its own channels.
+  const groupNames = Object.keys(groups ?? {})
+    .filter((name) => name !== 'auto')
+    .sort((a, b) => {
+      const ratioDelta = Number(groups[a].ratio) - Number(groups[b].ratio)
+      return ratioDelta || a.localeCompare(b)
+    })
+  const modelLists = await Promise.all(
+    groupNames.map((group) =>
+      unwrap<string[]>(
+        api.get('/api/user/models', { ...QUIET, params: { group } })
+      )
+    )
+  )
+
+  const groupsByModel: Record<string, string[]> = {}
+  groupNames.forEach((group, index) => {
+    for (const model of modelLists[index] ?? []) {
+      groupsByModel[model] = [...(groupsByModel[model] ?? []), group]
+    }
+  })
+  return { models: Object.keys(groupsByModel), groupsByModel }
+}

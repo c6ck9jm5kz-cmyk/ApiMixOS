@@ -20,7 +20,7 @@ import { nanoid } from 'nanoid'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { applyChange } from '../api'
-import { streamChatTurn } from '../lib/chat-stream'
+import { streamChatTurnAcrossGroups } from '../lib/chat-stream'
 import { trimHistory } from '../lib/history'
 import { buildSystemPrompt } from '../lib/system-prompt'
 import { describePlanForModel, runTool, TOOL_DEFINITIONS } from '../lib/tools'
@@ -39,6 +39,8 @@ export const OPS_ASSISTANT_ERRORS = {
 
 type UseOpsAssistantOptions = {
   model: string
+  /** Groups that offer the model, in the order they should be tried. */
+  groups: string[]
   /** Called after anything that may change the launcher badge counts. */
   onOverviewStale: () => void
 }
@@ -62,6 +64,10 @@ export function useOpsAssistant(options: UseOpsAssistantOptions) {
   // same change twice.
   const applyingRef = useRef(new Set<string>())
   const model = options.model
+  const groups = options.groups
+  // The group that last served this model; tried first on later turns so a
+  // conversation does not re-probe failing groups on every step.
+  const servingGroupRef = useRef<{ model: string; group?: string } | null>(null)
   const onOverviewStale = options.onOverviewStale
 
   useEffect(() => () => abortRef.current?.abort(), [])
@@ -122,7 +128,10 @@ export function useOpsAssistant(options: UseOpsAssistantOptions) {
             text: '',
             streaming: true,
           })
-          const turn = await streamChatTurn(
+          const serving = servingGroupRef.current
+          const knownGroup =
+            serving?.model === model ? serving.group : undefined
+          const { turn, group } = await streamChatTurnAcrossGroups(
             {
               model,
               messages: [
@@ -131,12 +140,16 @@ export function useOpsAssistant(options: UseOpsAssistantOptions) {
               ],
               tools: TOOL_DEFINITIONS,
             },
+            knownGroup
+              ? [knownGroup, ...groups.filter((name) => name !== knownGroup)]
+              : groups,
             (chunk) => {
               streamed += chunk
               patch(streamingId, { text: streamed })
             },
             controller.signal
           )
+          servingGroupRef.current = { model, group }
 
           if (turn.content) {
             patch(streamingId, { text: turn.content, streaming: false })
@@ -239,7 +252,7 @@ export function useOpsAssistant(options: UseOpsAssistantOptions) {
         abortRef.current = null
       }
     },
-    [append, patch, model, onOverviewStale]
+    [append, patch, model, groups, onOverviewStale]
   )
 
   const stop = useCallback(() => {
