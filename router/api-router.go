@@ -380,6 +380,20 @@ func SetApiRouter(router *gin.Engine) {
 			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
 		}
 
+		// Operations assistant: root-only dashboard agent endpoints. Reads give
+		// the agent compact context; every write is previewed first and applied
+		// only by an explicit dashboard confirmation.
+		opsAssistantRoute := apiRouter.Group("/ops_assistant")
+		opsAssistantRoute.Use(middleware.RootAuth())
+		{
+			opsAssistantRoute.GET("/overview", controller.GetOpsAssistantOverview)
+			opsAssistantRoute.PUT("/settings", controller.UpdateOpsAssistantSettings)
+			opsAssistantRoute.GET("/models", controller.GetOpsAssistantModels)
+			opsAssistantRoute.GET("/incidents", controller.GetOpsAssistantIncidents)
+			opsAssistantRoute.POST("/changes/preview", controller.PreviewOpsAssistantChange)
+			opsAssistantRoute.POST("/changes/apply", controller.ApplyOpsAssistantChange)
+		}
+
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")
 		deploymentsRoute.Use(middleware.AdminAuth())
