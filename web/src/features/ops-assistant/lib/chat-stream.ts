@@ -34,6 +34,13 @@ type StreamChunk = {
   error?: { message?: string }
 }
 
+/**
+ * The gateway refused the request before any of the reply was streamed (no
+ * channel for the model in that group, upstream out of accounts, and so on),
+ * so it is safe to send the same request again through another group.
+ */
+export class ChatRequestRejectedError extends Error {}
+
 async function readErrorMessage(response: Response): Promise<string> {
   const text = await response.text()
   try {
@@ -52,6 +59,7 @@ async function readErrorMessage(response: Response): Promise<string> {
 export async function streamChatTurn(
   request: {
     model: string
+    group?: string
     messages: ChatMessage[]
     tools: ToolDefinition[]
   },
@@ -67,7 +75,7 @@ export async function streamChatTurn(
     signal,
   })
   if (!response.ok || !response.body) {
-    throw new Error(await readErrorMessage(response))
+    throw new ChatRequestRejectedError(await readErrorMessage(response))
   }
 
   const turn: ChatTurn = { content: '', toolCalls: [] }
@@ -95,4 +103,39 @@ export async function streamChatTurn(
     }
   }
   return finalizeTurn(turn)
+}
+
+/**
+ * Run one chat turn, trying each group that offers the model until the
+ * gateway accepts the request. Returns the turn and the group that served it
+ * so later turns can go straight there.
+ */
+export async function streamChatTurnAcrossGroups(
+  request: {
+    model: string
+    messages: ChatMessage[]
+    tools: ToolDefinition[]
+  },
+  groups: string[],
+  onContent: (chunk: string) => void,
+  signal: AbortSignal
+): Promise<{ turn: ChatTurn; group?: string }> {
+  // Without group information the gateway falls back to the user's own group.
+  const candidates: (string | undefined)[] =
+    groups.length > 0 ? groups : [undefined]
+  let rejection: unknown
+  for (const group of candidates) {
+    try {
+      const turn = await streamChatTurn(
+        { ...request, group },
+        onContent,
+        signal
+      )
+      return { turn, group }
+    } catch (error: unknown) {
+      if (!(error instanceof ChatRequestRejectedError)) throw error
+      rejection = error
+    }
+  }
+  throw rejection
 }
