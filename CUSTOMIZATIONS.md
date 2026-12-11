@@ -290,3 +290,29 @@ bunx oxlint -c .oxlintrc.json \
 Do not commit deployment `.env` files, API keys, database dumps, logs, cached
 images, or cached videos. Each deployment should keep its own database and
 mounted `/data` directory while using the same application image.
+
+## Operations assistant
+
+- Adds a floating assistant at the bottom right of every page for the root
+  administrator only. It manages models through conversation: listing and
+  unlisting, price changes, adopting new upstream models, and troubleshooting,
+  plus usage and cost questions.
+- The agent loop runs in the dashboard and calls the model through the
+  session-authenticated playground endpoint, so it uses the administrator's own
+  permissions and stores no credentials. The driving model is saved in the
+  `ops_assistant_setting.model` option and can be switched from the panel.
+- Root-only endpoints under `/api/ops_assistant` give the agent compact views:
+  the model catalog (listing status, channels, prices in USD), pending upstream
+  model changes, and an incident summary (relay errors by channel and model,
+  failed tasks, disabled channels).
+- Every write goes through `POST /api/ops_assistant/changes/preview`, which
+  returns exact before/after values and warnings, and is applied by
+  `POST /api/ops_assistant/changes/apply` only after the administrator presses
+  Confirm on the card. The model can request previews but cannot apply.
+- "Hide" only removes a model from the pricing page and model lists; "remove"
+  also takes it out of its channels so it can no longer be called.
+- Price edits touch only the fields sent, refuse models billed by a tiered
+  expression, and warn about zero prices, tenfold jumps, and edits to a price
+  type that does not actually bill.
+- Relay error details in the incident summary require `ERROR_LOG_ENABLED=true`.
+

@@ -342,8 +342,9 @@ func GetOpsAssistantOverview(c *gin.Context) {
 	for _, channel := range channels {
 		settings := channel.GetOtherSettings()
 		if !settings.UpstreamModelUpdateCheckEnabled {
+			// Scheduled detection skips these channels, but a manual detection
+			// may still have staged changes for them.
 			unchecked = append(unchecked, opsAssistantChannelRef{ID: channel.Id, Name: channel.Name, Status: channel.Status})
-			continue
 		}
 		addModels, removeModels := collectPendingApplyUpstreamModelChanges(settings)
 		if len(addModels) == 0 && len(removeModels) == 0 {
